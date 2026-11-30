@@ -1,17 +1,31 @@
 # -*- coding: utf-8 -*-
 """模型调用：一次对话里最多跑 MAX_TOOL_ROUNDS 轮工具，超了就兜底转人工"""
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 
-from .config import API_URL, KEY_FILE, MAX_TOKENS, MAX_TOOL_ROUNDS, MODEL, SYSTEM_PROMPT, TEMPERATURE
+from .config import (
+    API_URL,
+    KEY_FILE,
+    MAX_TOKENS,
+    MAX_TOOL_ROUNDS,
+    MODEL,
+    MOCK_LLM,
+    SYSTEM_PROMPT,
+    TEMPERATURE,
+)
 from .tools import TOOLS, execute
 
 
 def load_key() -> str:
+    """优先环境变量（容器部署用），其次本地 key.txt（裸机跑用）"""
+    env = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if env:
+        return env
     if not KEY_FILE.exists():
-        raise RuntimeError(f"缺少 key 文件：{KEY_FILE}")
+        raise RuntimeError(f"缺少 key：既没有 DEEPSEEK_API_KEY 环境变量，也没有 {KEY_FILE}")
     return KEY_FILE.read_text(encoding="utf-8-sig").strip()
 
 
@@ -36,6 +50,10 @@ def _post(messages, tools, key):
 
 def chat(session_id: str, history: list, user_text: str, kb_hits: list):
     """history 是除本轮外的历史（role/content 列表），返回 (answer, tools_log, usage_ms)"""
+    if MOCK_LLM:  # 压测/限流联调用：不真调模型，只验证服务与限流链路
+        return f"[mock] 收到：{user_text}（历史 {len(history)} 条）", [], {
+            "latency_ms": 3, "in_tokens": 0, "out_tokens": 0,
+        }
     key = load_key()
     ctx = "\n".join(f"[{i+1}] {h['q']}\n{h['a']}" for i, h in enumerate(kb_hits)) or "（本轮没有检索到相关资料）"
     system = SYSTEM_PROMPT + f"\n\n【资料】\n{ctx}"
