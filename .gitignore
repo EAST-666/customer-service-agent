@@ -2,7 +2,9 @@ __pycache__/
 *.pyc
 key.txt
 data/orders.db
+data/app.db
 data/sessions.json
 data/tickets.json
+.env
 logs/
 *.log
