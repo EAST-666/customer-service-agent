@@ -1,0 +1,15 @@
+# UNVERIFIED: 本机没有 docker，仅静态编写，未执行过
+__pycache__/
+*.pyc
+.git/
+.gitignore
+key.txt
+data/*.db
+data/sessions.json
+data/tickets.json
+logs/
+docs/
+scripts/
+tools/
+tests/
+*.md
