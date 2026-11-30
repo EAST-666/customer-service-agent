@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
-"""三个工具：查订单、申请退款、转人工。参数一律在本地再校验一遍。"""
-import json
+"""三个工具：查订单、申请退款、转人工。参数一律在本地再校验一遍。
+
+数据层已从 sqlite3 直连 / tickets.json 换成 SQLAlchemy ORM（app.db），
+SQL 都是通用写法，DATABASE_URL 换成 MySQL 也能跑。
+"""
 import random
 import re
-import sqlite3
-import time
 from datetime import datetime, timedelta
-from pathlib import Path
 
-from .config import ORDERS_DB, TICKETS_PATH
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+
+from .db import Order, SessionLocal, Ticket
+from .obs import log_event
 
 ORDER_ID_RE = re.compile(r"^(SF\d{10}|\d{8,14})$")
 CARRIERS = ["顺丰速运", "中通快递", "圆通速递"]
@@ -54,18 +58,13 @@ TOOLS = [
                 "properties": {
                     "reason": {"type": "string", "description": "一句话说明为什么要转人工"},
                     "summary": {"type": "string", "description": "给坐席看的上下文摘要，含订单号和用户诉求"},
+                    "order_id": {"type": "string", "description": "相关订单号，没有就不传"},
                 },
                 "required": ["reason", "summary"],
             },
         },
     },
 ]
-
-
-def _conn():
-    c = sqlite3.connect(ORDERS_DB)
-    c.row_factory = sqlite3.Row
-    return c
 
 
 def _track(order_id: str, status: str):
@@ -85,11 +84,11 @@ def order_lookup(order_id: str):
     oid = (order_id or "").strip().upper()
     if not ORDER_ID_RE.match(oid):
         return {"error": "invalid_order_id", "message": "订单号格式不对，应为 SF 开头 12 位或 8-14 位数字"}
-    with _conn() as c:
-        row = c.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
-    if row is None:
-        return {"error": "not_found", "message": f"没有查到订单 {oid}"}
-    data = dict(row)
+    with SessionLocal() as db:
+        row = db.get(Order, oid)
+        if row is None:
+            return {"error": "not_found", "message": f"没有查到订单 {oid}"}
+        data = row.to_dict()
     data["tracking"] = _track(oid, data["status"])
     return data
 
@@ -98,43 +97,77 @@ def create_refund(order_id: str, reason: str):
     oid = (order_id or "").strip().upper()
     if reason not in REFUND_REASONS:
         return {"error": "invalid_reason", "message": f"退款原因必须是：{'/'.join(sorted(REFUND_REASONS))}"}
-    with _conn() as c:
-        row = c.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
+    with SessionLocal() as db:
+        # MySQL 下是行锁；SQLite 忽略 FOR UPDATE，但写事务本身是串行的
+        row = db.execute(select(Order).where(Order.order_id == oid).with_for_update()).scalar_one_or_none()
         if row is None:
             return {"error": "not_found", "message": f"没有查到订单 {oid}"}
-        if row["status"] in ("已签收", "已完成") and (time.time() - row["created_ts"]) > 7 * 86400:
+        if row.status in ("已签收", "已完成") and (datetime.now() - row.created_at).total_seconds() > 7 * 86400:
             return {"error": "refund_window_closed", "message": "该订单已超过 7 天无理由退款期，需要人工审核"}
-        if row["refund_state"] == "处理中":
+        if row.refund_state == "处理中":
             return {"error": "duplicate", "message": "该订单已有退款申请在处理中"}
         refund_id = "R" + datetime.now().strftime("%y%m%d") + f"{random.randint(1000, 9999)}"
-        c.execute("UPDATE orders SET refund_state = ? WHERE order_id = ?", ("处理中", oid))
-        c.commit()
+        row.refund_state = "处理中"
+        db.commit()
+    log_event("refund_created", order_id=oid, reason=reason, refund_id=refund_id)
     return {"refund_id": refund_id, "status": "已受理", "eta": "1-3 个工作日原路退回"}
 
 
-def handoff_human(reason: str, summary: str, session_id: str = ""):
-    path = Path(TICKETS_PATH)
-    items = []
-    if path.exists():
-        items = json.loads(path.read_text(encoding="utf-8-sig"))
-    ticket_no = "H" + datetime.now().strftime("%y%m%d") + f"{len(items) + 1:03d}"
-    items.append({
-        "ticket_no": ticket_no, "session_id": session_id, "reason": reason,
-        "summary": summary, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "待接单",
-    })
-    path.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
-    return {"ticket_no": ticket_no, "queue_position": len(items), "sla": "工作时间内 5 分钟响应"}
+def _next_ticket_no(db, prefix: str) -> str:
+    """当天票号取「已有最大序号 + 1」。不用 count：迁移来的历史票号可能不连续（有 002/003 没有 001），count 会撞主键。"""
+    nos = db.execute(
+        select(Ticket.ticket_no).where(Ticket.ticket_no.like(prefix + "%"))
+    ).scalars().all()
+    max_n = 0
+    for no in nos:
+        tail = no[len(prefix):]
+        if tail.isdigit():
+            max_n = max(max_n, int(tail))
+    return f"{prefix}{max_n + 1:03d}"
+
+
+def handoff_human(reason: str, summary: str, session_id: str = "", order_id: str | None = None):
+    now = datetime.now()
+    prefix = "H" + now.strftime("%y%m%d")
+    ticket_no = None
+    with SessionLocal() as db:
+        for _ in range(5):  # 并发下票号可能撞，主键冲突就重算
+            ticket_no = _next_ticket_no(db, prefix)
+            db.add(Ticket(
+                ticket_no=ticket_no, session_id=session_id, order_id=order_id,
+                reason=reason, summary=summary, status="待接单", created_at=now,
+            ))
+            try:
+                db.commit()
+                break
+            except IntegrityError:
+                db.rollback()
+                ticket_no = None
+        if ticket_no is None:
+            raise RuntimeError("工单号连续冲突，建单失败")
+        queue_position = db.execute(
+            select(func.count()).select_from(Ticket).where(Ticket.status == "待接单")
+        ).scalar() or 1
+    log_event("ticket_created", ticket_no=ticket_no, sid=session_id, order_id=order_id,
+              reason=reason, queue_position=queue_position)
+    return {"ticket_no": ticket_no, "queue_position": queue_position, "sla": "工作时间内 5 分钟响应"}
 
 
 def execute(name: str, args: dict, session_id: str = ""):
     """分发 + 兜底：任何异常都包成 error 交回模型，不向上抛"""
     try:
         if name == "order_lookup":
-            return order_lookup(args.get("order_id", ""))
-        if name == "create_refund":
-            return create_refund(args.get("order_id", ""), args.get("reason", ""))
-        if name == "handoff_human":
-            return handoff_human(args.get("reason", ""), args.get("summary", ""), session_id)
-        return {"error": "unknown_tool", "message": f"没有这个工具：{name}"}
+            result = order_lookup(args.get("order_id", ""))
+        elif name == "create_refund":
+            result = create_refund(args.get("order_id", ""), args.get("reason", ""))
+        elif name == "handoff_human":
+            result = handoff_human(
+                args.get("reason", ""), args.get("summary", ""), session_id, args.get("order_id") or None
+            )
+        else:
+            result = {"error": "unknown_tool", "message": f"没有这个工具：{name}"}
     except Exception as e:  # noqa: BLE001
-        return {"error": "tool_exception", "message": f"{type(e).__name__}: {e}"}
+        result = {"error": "tool_exception", "message": f"{type(e).__name__}: {e}"}
+    log_event("tool_call", sid=session_id, tool=name, args=args,
+              ok="error" not in result, error=result.get("error"), result=result)
+    return result
