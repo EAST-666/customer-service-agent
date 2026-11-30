@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""配置：路径、模型、限流、轮数等"""
+"""配置：路径、模型、限流、Redis、数据库、轮数等"""
 import os
 from pathlib import Path
 
@@ -9,9 +9,10 @@ LOGS = ROOT / "logs"
 LOGS.mkdir(exist_ok=True)
 
 FAQ_PATH = DATA / "faq.json"
-ORDERS_DB = DATA / "orders.db"
-TICKETS_PATH = DATA / "tickets.json"
-SESSIONS_PATH = DATA / "sessions.json"
+ORDERS_DB = DATA / "orders.db"          # 旧 sqlite（迁移源，跑完迁移可留档）
+TICKETS_PATH = DATA / "tickets.json"    # 旧工单 json（迁移源）
+SESSIONS_PATH = DATA / "sessions.json"  # 旧会话文件（已改 Redis，留档）
+APP_DB_PATH = DATA / "app.db"           # 新库默认路径
 LOG_PATH = LOGS / "app.jsonl"
 
 KEY_FILE = Path(os.getenv("CS_KEY_FILE", str(ROOT / "key.txt")))
@@ -24,11 +25,32 @@ MAX_TOKENS = int(os.getenv("CS_MAX_TOKENS", "500"))
 HISTORY_KEEP = int(os.getenv("CS_HISTORY_KEEP", "8"))
 # 同一轮里最多让模型调用几次工具
 MAX_TOOL_ROUNDS = int(os.getenv("CS_MAX_TOOL_ROUNDS", "4"))
-# 单会话限流：60 秒内最多 20 次
+# 单会话限流：60 秒内最多 20 次（令牌桶：桶容量 20，按 20/60 每秒补充）
 RATE_LIMIT = int(os.getenv("CS_RATE_LIMIT", "20"))
 RATE_WINDOW = int(os.getenv("CS_RATE_WINDOW", "60"))
+RATE_PREFIX = os.getenv("CS_RATE_PREFIX", "cs:rl:")
 
 TOP_K = int(os.getenv("CS_TOP_K", "3"))
+
+# ---------- Redis ----------
+REDIS_URL = os.getenv("CS_REDIS_URL") or os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+REDIS_TIMEOUT = float(os.getenv("CS_REDIS_TIMEOUT", "1.0"))
+SESSION_PREFIX = os.getenv("CS_SESSION_PREFIX", "cs:sess:")
+SESSION_TTL = int(os.getenv("CS_SESSION_TTL", "7200"))  # 秒；每次写入续期
+# Redis 掉线后每隔多少秒重试连接
+REDIS_RETRY_SEC = float(os.getenv("CS_REDIS_RETRY_SEC", "15"))
+
+# ---------- 数据库 ----------
+# 默认 sqlite:///data/app.db；用绝对路径，避免换工作目录后连到另一个库。
+# MySQL 示例：mysql+pymysql://cs:cs@127.0.0.1:3306/cs_agent?charset=utf8mb4
+DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{APP_DB_PATH.as_posix()}"
+
+# 压测/联调用：置 1 时不真调模型（默认关闭，正常跑仍走 DeepSeek）
+MOCK_LLM = os.getenv("CS_MOCK_LLM", "0") == "1"
+
+# 指标滚动窗口（秒）
+QPS_WINDOW = float(os.getenv("CS_QPS_WINDOW", "10"))
+ERROR_WINDOW = float(os.getenv("CS_ERROR_WINDOW", "60"))
 
 SYSTEM_PROMPT = """你是一名企业在线客服，服务对象是下单用户。
 你的知识只来自下面提供的【资料】和工具返回结果。
