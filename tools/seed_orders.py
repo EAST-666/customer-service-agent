@@ -1,39 +1,38 @@
 # -*- coding: utf-8 -*-
-"""建 orders.db 并塞 4 条示例订单（可重复执行，先删旧表）"""
-import sqlite3
-import time
+"""造 4 条示例订单写进新库（默认 data/app.db，可重复执行，先清空 orders 表）"""
+import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DB = ROOT / "data" / "orders.db"
+sys.path.insert(0, str(ROOT))
+
+from sqlalchemy import delete  # noqa: E402
+
+from app.db import Order, SessionLocal, init_db  # noqa: E402
 
 ORDERS = [
-    # order_id, 状态, 承运商, 运单号, 金额, 创建于几天前, 退款状态
-    ("SF1234567890", "运输中", "顺丰速运", "SF1234567890", 199.0, 1, "无"),
-    ("SF9876543210", "已签收", "中通快递", "ZT7788990011", 89.9, 3, "无"),
-    ("202401150001", "待发货", "圆通速递", "-", 45.5, 0, "无"),
-    ("SF5555666677", "已完成", "顺丰速运", "SF5555666677", 129.0, 20, "无"),
+    # order_id, user_id, 状态, 承运商, 运单号, 金额, 创建于几天前, 退款状态
+    ("SF1234567890", "u1001", "运输中", "顺丰速运", "SF1234567890", 199.0, 1, "无"),
+    ("SF9876543210", "u1002", "已签收", "中通快递", "ZT7788990011", 89.9, 3, "无"),
+    ("202401150001", "u1003", "待发货", "圆通速递", "-", 45.5, 0, "无"),
+    ("SF5555666677", "u1004", "已完成", "顺丰速运", "SF5555666677", 129.0, 20, "无"),
 ]
 
 
 def main():
-    DB.parent.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    with sqlite3.connect(DB) as c:
-        c.execute("DROP TABLE IF EXISTS orders")
-        c.execute("""
-            CREATE TABLE orders (
-                order_id TEXT PRIMARY KEY,
-                status TEXT, carrier TEXT, tracking_no TEXT,
-                amount REAL, created_ts REAL, refund_state TEXT
-            )""")
-        c.executemany(
-            "INSERT INTO orders VALUES (?,?,?,?,?,?,?)",
-            [(oid, st, ca, tn, amt, now - days * 86400, rs) for oid, st, ca, tn, amt, days, rs in ORDERS],
-        )
-        c.commit()
-        n = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
-    print(f"orders.db 就绪：{DB}（{n} 条订单）")
+    init_db()
+    now = datetime.now()
+    with SessionLocal() as db:
+        db.execute(delete(Order))
+        for oid, uid, st, ca, tn, amt, days, rs in ORDERS:
+            db.add(Order(
+                order_id=oid, user_id=uid, status=st, carrier=ca, tracking_no=tn,
+                amount=amt, refund_state=rs, created_at=now - timedelta(days=days),
+            ))
+        db.commit()
+        n = db.query(Order).count()
+    print(f"app.db 就绪：{n} 条订单")
     for oid, *_ in ORDERS:
         print(" ", oid)
 
