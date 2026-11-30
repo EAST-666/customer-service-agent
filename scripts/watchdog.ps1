@@ -1,11 +1,11 @@
-﻿# 客服 Agent 服务：24 小时长驻的健康检查与自动重启
+# 客服 Agent 服务：24 小时长驻的健康检查与自动重启
 # 用法（手动）: powershell -ExecutionPolicy Bypass -File scripts\watchdog.ps1
 # 用法（后台）: Start-Process powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-File','<本文件绝对路径>' -WindowStyle Hidden
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [int]$IntervalSec = 300,
     [string]$Url = "http://127.0.0.1:8099/health",
-    [string]$Python = "D:\bangong\venv-w2\Scripts\python.exe",
+    [string]$Python = "D:\bangong\求职\.venv\Scripts\python.exe",
     [int]$Port = 8099
 )
 
