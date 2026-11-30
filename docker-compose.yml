@@ -1,0 +1,69 @@
+# UNVERIFIED: 本机没有 docker，仅静态编写，未执行过
+# 三服务：api（本仓库）+ redis（会话/限流）+ mysql（订单/工单）
+# 启动前：把 DeepSeek key 放进同目录 .env（内容：DEEPSEEK_API_KEY=sk-xxx），
+#        或直接把 key.txt 放同目录（compose 会只读挂进 /app/key.txt）。
+services:
+  api:
+    build: .
+    image: customer-service-agent:local
+    ports:
+      - "8099:8099"
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      CS_REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: mysql+pymysql://cs:cs_pass@mysql:3306/cs_after_sale?charset=utf8mb4
+      TZ: Asia/Shanghai
+    volumes:
+      - ./key.txt:/app/key.txt:ro
+      - ./logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=2).status==200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root_pass
+      MYSQL_DATABASE: cs_after_sale
+      MYSQL_USER: cs
+      MYSQL_PASSWORD: cs_pass
+      TZ: Asia/Shanghai
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -proot_pass --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  redis-data:
+  mysql-data:
